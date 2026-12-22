@@ -34,6 +34,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let recoveryDirection = null;
   let consecutiveLosses = 0;
   let recoveryCycleActive = false;
+  let recoveryTradePending = false;
 
   const FALLBACK_DECIMALS = {
     stpRNG: 2,
@@ -257,7 +258,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function processStrategyTick(price, tickEpoch, tickSymbol) {
     const state = strategyStates.get(tickSymbol);
-    if (!state) return;
+    if (
+      !state ||
+      recoveryMarketSymbol ||
+      tradeInFlight ||
+      activeContractId ||
+      buyRequestPending ||
+      uncertainTrade ||
+      paused
+    ) return;
 
     const epoch = Number(tickEpoch);
 
@@ -325,27 +334,17 @@ document.addEventListener("DOMContentLoaded", () => {
       scanStartEpoch === null ||
       epoch < scanStartEpoch ||
       epoch % 60 >= SCAN_WINDOW_SECONDS ||
-      (!recoveryMarketSymbol &&
-        selectedMarket !== AUTO_MARKET &&
-        selectedMarket !== tickSymbol) ||
-      (recoveryMarketSymbol && recoveryMarketSymbol !== tickSymbol) ||
-      tradeInFlight ||
-      activeContractId ||
-      buyRequestPending ||
-      uncertainTrade ||
-      paused
+      (selectedMarket !== AUTO_MARKET &&
+        selectedMarket !== tickSymbol)
     ) return;
 
-    if (!recoveryMarketSymbol) {
-      recoveryMarketSymbol = tickSymbol;
-      recoveryDirection = contractType;
-    }
-    const tradeDirection = recoveryDirection || contractType;
+    recoveryMarketSymbol = tickSymbol;
+    recoveryDirection = contractType;
     appendLogLine(
-      `${MARKETS.find(item => item.symbol === tickSymbol).label}: EMA 10/20 crossover in the first 30 seconds; entering ${tradeDirection} immediately.`,
+      `${MARKETS.find(item => item.symbol === tickSymbol).label}: EMA 10/20 ${contractType} crossover in the first 30 seconds; entering immediately.`,
       "lime"
     );
-    placeTrade(tradeDirection, tickSymbol);
+    placeTrade(contractType, tickSymbol);
   }
 
   function stake() {
@@ -356,11 +355,13 @@ document.addEventListener("DOMContentLoaded", () => {
     waitingProposal = false;
   }
 
-  function resetToScan() {
+  function resetToScan(showScanningMessage = true) {
     clearProposalState();
     tradeInFlight = Boolean(activeContractId || uncertainTrade);
     activeTradeSymbol = activeContractId ? activeTradeSymbol : null;
-    appendLogLine("Scanning...", "#a78bfa");
+    if (showScanningMessage) {
+      appendLogLine("Scanning...", "#a78bfa");
+    }
   }
 
   function fullReset() {
@@ -375,6 +376,7 @@ document.addEventListener("DOMContentLoaded", () => {
       recoveryDirection = null;
       currentStake = 0;
       recoveryCycleActive = false;
+      recoveryTradePending = false;
       tradeInFlight = false;
       activeTradeSymbol = null;
     }
@@ -507,6 +509,28 @@ document.addEventListener("DOMContentLoaded", () => {
       activeTradeSymbol = null;
       appendLogLine(`Cannot build Rise/Fall proposal: ${error.message}`, "red");
     }
+  }
+
+  function startPendingRecoveryTrade() {
+    if (
+      !recoveryTradePending ||
+      !running ||
+      paused ||
+      !recoveryMarketSymbol ||
+      !recoveryDirection ||
+      tradeInFlight ||
+      activeContractId ||
+      buyRequestPending ||
+      uncertainTrade ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN
+    ) return;
+
+    appendLogLine(
+      `Recovery continues immediately on ${recoveryMarketSymbol} with ${recoveryDirection}.`,
+      "orange"
+    );
+    placeTrade(recoveryDirection, recoveryMarketSymbol);
   }
 
   function onTick(price, tickEpoch, tickSymbol, tickPipSize) {
@@ -709,6 +733,8 @@ document.addEventListener("DOMContentLoaded", () => {
             subscribe: 1
           });
         }
+
+        startPendingRecoveryTrade();
       };
 
       ws.onmessage = e => {
@@ -758,6 +784,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
           if (payload.echo_req && payload.echo_req.buy) {
             buyRequestPending = false;
+            recoveryTradePending = false;
             tradeInFlight = false;
             activeTradeSymbol = null;
             if (!recoveryCycleActive) {
@@ -766,6 +793,9 @@ document.addEventListener("DOMContentLoaded", () => {
             }
           } else if (waitingProposal) {
             clearProposalState();
+            if (recoveryCycleActive) {
+              recoveryTradePending = false;
+            }
             tradeInFlight = false;
             activeTradeSymbol = null;
             if (!recoveryCycleActive) {
@@ -850,6 +880,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
               tradeInFlight = false;
               activeTradeSymbol = null;
+              if (recoveryCycleActive) {
+                recoveryTradePending = false;
+              }
               break;
             }
 
@@ -875,12 +908,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
             if (!activeContractId) {
               buyRequestPending = false;
+              recoveryTradePending = false;
               tradeInFlight = false;
               activeTradeSymbol = null;
               break;
             }
 
             buyRequestPending = false;
+            recoveryTradePending = false;
             currentStake = Number(payload.buy.buy_price || currentStake);
             recoveryCycleActive = true;
 
@@ -922,18 +957,20 @@ document.addEventListener("DOMContentLoaded", () => {
                   totalProfit.toFixed(2);
               }
 
-              if (pnl >= 0) {
+              if (pnl > 0) {
                 currentStake = 0;
                 stakeIndex = 0;
                 consecutiveLosses = 0;
                 recoveryMarketSymbol = null;
                 recoveryDirection = null;
                 recoveryCycleActive = false;
+                recoveryTradePending = false;
+                resetStrategyScan();
                 appendLogLine(
                   `WIN +${pnl.toFixed(2)} | stake ladder reset to ${getStakeSequence()[0].toFixed(2)}.`,
                   "lime"
                 );
-              } else {
+              } else if (pnl < 0) {
                 consecutiveLosses += 1;
                 const stakeSequence = getStakeSequence();
                 stakeIndex += 1;
@@ -956,6 +993,14 @@ document.addEventListener("DOMContentLoaded", () => {
                   "red"
                 );
                 currentStake = 0;
+                recoveryTradePending = true;
+              } else {
+                appendLogLine(
+                  "BREAKEVEN: recovery remains locked to the same market and direction; repeating the current stake.",
+                  "orange"
+                );
+                currentStake = 0;
+                recoveryTradePending = true;
               }
 
               if (levelEl) {
@@ -968,6 +1013,7 @@ document.addEventListener("DOMContentLoaded", () => {
               ) {
                 paused = true;
                 riskLimitReached = true;
+                recoveryTradePending = false;
                 appendLogLine(
                   totalProfit >= TARGET_PROFIT
                     ? `Profit target ${TARGET_PROFIT.toFixed(2)} reached. Trading paused.`
@@ -976,7 +1022,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 );
               }
 
-              resetToScan();
+              resetToScan(!recoveryTradePending && !paused);
+              startPendingRecoveryTrade();
 
               if (
                 ws &&
@@ -1069,6 +1116,9 @@ document.addEventListener("DOMContentLoaded", () => {
       paused ? "PAUSED" : "RUNNING",
       "yellow"
     );
+    if (!paused) {
+      startPendingRecoveryTrade();
+    }
   };
 
   stopBtn.onclick = () => {
